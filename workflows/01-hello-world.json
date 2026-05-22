@@ -1,0 +1,80 @@
+{
+  "Comment": "Workflow Hello World — demonstra estrutura básica de uma State Machine",
+  "StartAt": "Saudar",
+  "States": {
+    "Saudar": {
+      "Type": "Pass",
+      "Comment": "Pass: repassa a entrada sem chamar serviço externo. Útil para transformações de dados.",
+      "Parameters": {
+        "mensagem.$": "States.Format('Olá, {}! Bem-vindo ao Step Functions.', $.nome)",
+        "timestamp.$": "$$.Execution.StartTime",
+        "executionId.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.resultado",
+      "Next": "VerificarNome"
+    },
+
+    "VerificarNome": {
+      "Type": "Choice",
+      "Comment": "Choice: bifurca o fluxo baseado em condições — sem Next, usa Choices + Default.",
+      "Choices": [
+        {
+          "Variable": "$.nome",
+          "StringEquals": "admin",
+          "Next": "SaudacaoAdmin"
+        },
+        {
+          "Variable": "$.nome",
+          "IsPresent": false,
+          "Next": "NomeFaltando"
+        }
+      ],
+      "Default": "SaudacaoGenerica"
+    },
+
+    "SaudacaoAdmin": {
+      "Type": "Pass",
+      "Parameters": {
+        "mensagem": "Olá, Administrador! Acesso privilegiado detectado.",
+        "nivel": "admin"
+      },
+      "ResultPath": "$.resultado",
+      "Next": "Finalizar"
+    },
+
+    "NomeFaltando": {
+      "Type": "Fail",
+      "Comment": "Fail: termina a execução com erro. ErrorPath e CausePath aceitam JsonPath.",
+      "Error": "NOME_AUSENTE",
+      "Cause": "O campo 'nome' é obrigatório na entrada do workflow."
+    },
+
+    "SaudacaoGenerica": {
+      "Type": "Pass",
+      "Parameters": {
+        "mensagem.$": "$.resultado.mensagem",
+        "nivel": "usuario"
+      },
+      "ResultPath": "$.resultado",
+      "Next": "AguardarUmSegundo"
+    },
+
+    "AguardarUmSegundo": {
+      "Type": "Wait",
+      "Comment": "Wait: pausa a execução. Pode usar 'Seconds', 'Timestamp', 'SecondsPath' ou 'TimestampPath'.",
+      "Seconds": 1,
+      "Next": "Finalizar"
+    },
+
+    "Finalizar": {
+      "Type": "Pass",
+      "Comment": "End: true termina a execução com sucesso. O output final é o estado deste state.",
+      "Parameters": {
+        "status": "SUCESSO",
+        "resultado.$": "$.resultado",
+        "executadoEm.$": "$$.Execution.StartTime"
+      },
+      "End": true
+    }
+  }
+}

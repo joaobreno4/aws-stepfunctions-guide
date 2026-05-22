@@ -1,0 +1,18 @@
+# Arquivos de estado e cache do Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+.terraform.lock.hcl
+
+# Variáveis sensíveis (onde ficam senhas/tokens)
+*.tfvars
+*.tfvars.json
+
+# Arquivos temporários e zips gerados pelos data "archive_file"
+*.zip
+tmp/
+
+# Sistema Operacional e IDEs
+.DS_Store
+.vscode/
+.idea/

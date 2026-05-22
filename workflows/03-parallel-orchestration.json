@@ -1,0 +1,264 @@
+{
+  "Comment": "Workflow Avançado — Orquestração paralela de múltiplos arquivos com agregação e fallback",
+  "StartAt": "PrepararLote",
+  "TimeoutSeconds": 3600,
+  "States": {
+
+    "PrepararLote": {
+      "Type": "Task",
+      "Comment": "Descobre todos os arquivos do lote no S3 e prepara a lista para processamento.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${PrepararLoteFunctionArn}",
+        "Payload": {
+          "bucketOrigem.$": "$.bucketOrigem",
+          "prefixo.$":      "$.prefixo",
+          "extensao":       ".csv"
+        }
+      },
+      "ResultSelector": {
+        "arquivos.$": "$.Payload.arquivos",
+        "totalArquivos.$": "$.Payload.totalArquivos",
+        "loteId.$": "$.Payload.loteId"
+      },
+      "ResultPath": "$.lote",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.erro",
+          "Next": "FalhaGlobal"
+        }
+      ],
+      "Next": "LoteNaoVazio?"
+    },
+
+    "LoteNaoVazio?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.lote.totalArquivos",
+          "NumericGreaterThan": 0,
+          "Next": "ProcessarEmParalelo"
+        }
+      ],
+      "Default": "LoteVazioAviso"
+    },
+
+    "LoteVazioAviso": {
+      "Type": "Pass",
+      "Parameters": {
+        "status": "LOTE_VAZIO",
+        "mensagem": "Nenhum arquivo encontrado para processar.",
+        "loteId.$": "$.lote.loteId"
+      },
+      "End": true
+    },
+
+    "ProcessarEmParalelo": {
+      "Type": "Map",
+      "Comment": "Map: itera sobre $.lote.arquivos, criando uma execução paralela por item (até MaxConcurrency simultâneas).",
+      "ItemsPath": "$.lote.arquivos",
+      "ItemSelector": {
+        "arquivo.$":  "$$.Map.Item.Value",
+        "indice.$":   "$$.Map.Item.Index",
+        "loteId.$":   "$.lote.loteId",
+        "bucketOrigem.$": "$.bucketOrigem"
+      },
+      "MaxConcurrency": 10,
+      "ToleratedFailurePercentage": 20,
+      "ResultPath": "$.resultadosIndividuais",
+      "Iterator": {
+        "StartAt": "ProcessarArquivoUnico",
+        "States": {
+          "ProcessarArquivoUnico": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+              "FunctionName": "${ProcessarArquivoFunctionArn}",
+              "Payload": {
+                "arquivo.$":      "$.arquivo",
+                "loteId.$":       "$.loteId",
+                "bucketOrigem.$": "$.bucketOrigem"
+              }
+            },
+            "ResultSelector": {
+              "arquivo.$":    "$.Payload.arquivo",
+              "registros.$":  "$.Payload.registros",
+              "status.$":     "$.Payload.status",
+              "duracao.$":    "$.Payload.duracaoMs"
+            },
+            "TimeoutSeconds": 300,
+            "Retry": [
+              {
+                "ErrorEquals": ["Lambda.TooManyRequestsException", "ProcessamentoTemporarioError"],
+                "IntervalSeconds": 5,
+                "MaxAttempts": 3,
+                "BackoffRate": 2,
+                "JitterStrategy": "FULL"
+              }
+            ],
+            "Catch": [
+              {
+                "ErrorEquals": ["States.ALL"],
+                "ResultPath": "$.falha",
+                "Next": "MarcarArquivoFalhou"
+              }
+            ],
+            "Next": "MarcarArquivoSucesso"
+          },
+          "MarcarArquivoSucesso": {
+            "Type": "Pass",
+            "Parameters": {
+              "arquivo.$":   "$.arquivo",
+              "registros.$": "$.registros",
+              "duracao.$":   "$.duracao",
+              "status":      "SUCESSO"
+            },
+            "End": true
+          },
+          "MarcarArquivoFalhou": {
+            "Type": "Pass",
+            "Parameters": {
+              "arquivo.$": "$.arquivo.key",
+              "status":    "FALHOU",
+              "erro.$":    "$.falha"
+            },
+            "End": true
+          }
+        }
+      },
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ExceedToleratedFailureThreshold"],
+          "ResultPath": "$.erroLote",
+          "Next": "FalhaLoteCritica"
+        }
+      ],
+      "Next": "AgregarResultados"
+    },
+
+    "AgregarResultados": {
+      "Type": "Task",
+      "Comment": "Lambda agrega todos os resultados individuais em um resumo do lote.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AgregarResultadosFunctionArn}",
+        "Payload": {
+          "loteId.$":              "$.lote.loteId",
+          "totalArquivos.$":       "$.lote.totalArquivos",
+          "resultados.$":          "$.resultadosIndividuais",
+          "executionId.$":         "$$.Execution.Id",
+          "iniciouEm.$":           "$$.Execution.StartTime"
+        }
+      },
+      "ResultSelector": {
+        "totalSucesso.$":  "$.Payload.totalSucesso",
+        "totalFalha.$":    "$.Payload.totalFalha",
+        "totalRegistros.$": "$.Payload.totalRegistros",
+        "relatorioUrl.$":  "$.Payload.relatorioUrl"
+      },
+      "ResultPath": "$.resumo",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.erro",
+          "Next": "NotificarComFallback"
+        }
+      ],
+      "Next": "HouveAlgumaFalha?"
+    },
+
+    "HouveAlgumaFalha?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.resumo.totalFalha",
+          "NumericGreaterThan": 0,
+          "Next": "NotificarComFalhasParciais"
+        }
+      ],
+      "Default": "NotificarSucessoTotal"
+    },
+
+    "NotificarSucessoTotal": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicArn}",
+        "Subject": "Lote Processado com Sucesso Total",
+        "Message.$": "States.Format('Lote {} concluído. {} arquivos, {} registros. Relatório: {}', $.lote.loteId, $.resumo.totalSucesso, $.resumo.totalRegistros, $.resumo.relatorioUrl)"
+      },
+      "ResultPath": null,
+      "Next": "Concluido"
+    },
+
+    "NotificarComFalhasParciais": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicArn}",
+        "Subject": "Lote Processado com Falhas Parciais",
+        "Message.$": "States.Format('Lote {} parcialmente concluído. Sucesso: {}, Falhas: {}. Relatório: {}', $.lote.loteId, $.resumo.totalSucesso, $.resumo.totalFalha, $.resumo.relatorioUrl)"
+      },
+      "ResultPath": null,
+      "Next": "Concluido"
+    },
+
+    "NotificarComFallback": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicArn}",
+        "Subject": "ATENÇÃO: Falha na Agregação de Resultados",
+        "Message.$": "States.Format('Lote {} — processamento ocorreu mas agregação falhou. ExecutionId: {}', $.lote.loteId, $$.Execution.Id)"
+      },
+      "ResultPath": null,
+      "Next": "Concluido"
+    },
+
+    "Concluido": {
+      "Type": "Pass",
+      "Parameters": {
+        "status": "CONCLUIDO",
+        "loteId.$": "$.lote.loteId",
+        "resumo.$": "$.resumo",
+        "executionId.$": "$$.Execution.Id"
+      },
+      "End": true
+    },
+
+    "FalhaLoteCritica": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicArn}",
+        "Subject": "CRÍTICO: Taxa de Falha do Lote Excedida",
+        "Message.$": "States.Format('Lote {} falhou criticamente (>20%% de erros). ExecutionId: {}', $.lote.loteId, $$.Execution.Id)"
+      },
+      "ResultPath": null,
+      "Next": "FalhaGlobal"
+    },
+
+    "FalhaGlobal": {
+      "Type": "Fail",
+      "Error": "FALHA_CRITICA_LOTE",
+      "CausePath": "States.Format('{}', $.erro)"
+    }
+  }
+}

@@ -1,0 +1,352 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Stack completa para o workflow de processamento de arquivos com Step Functions.
+  Inclui Lambdas, DynamoDB, S3, SNS, IAM roles e a State Machine.
+
+Parameters:
+  Ambiente:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  EmailAlertas:
+    Type: String
+    Description: E-mail para receber notificações SNS
+  TamanhoMaximoMB:
+    Type: Number
+    Default: 100
+
+# ─────────────────────────────────────────────
+# S3
+# ─────────────────────────────────────────────
+Resources:
+
+  BucketOrigem:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "arquivo-origem-${Ambiente}-${AWS::AccountId}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true  # Dispara EventBridge em puts — aciona a State Machine
+
+  BucketRelatorios:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "arquivo-relatorios-${Ambiente}-${AWS::AccountId}"
+      LifecycleConfiguration:
+        Rules:
+          - Status: Enabled
+            ExpirationInDays: 90
+
+# ─────────────────────────────────────────────
+# DynamoDB
+# ─────────────────────────────────────────────
+
+  TabelaProcessamentos:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "Processamentos-${Ambiente}"
+      BillingMode: PAY_PER_REQUEST
+      TableClass: STANDARD
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+# ─────────────────────────────────────────────
+# SNS
+# ─────────────────────────────────────────────
+
+  TopicAlertas:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "processamento-alertas-${Ambiente}"
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref EmailAlertas
+
+# ─────────────────────────────────────────────
+# IAM — Lambda
+# ─────────────────────────────────────────────
+
+  RoleLambda:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "role-lambda-processamento-${Ambiente}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LambdaPermissoes
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:HeadObject]
+                Resource: !Sub "${BucketOrigem.Arn}/*"
+              - Effect: Allow
+                Action: [s3:PutObject]
+                Resource: !Sub "${BucketRelatorios.Arn}/*"
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:BatchWriteItem]
+                Resource: !GetAtt TabelaProcessamentos.Arn
+
+# ─────────────────────────────────────────────
+# IAM — Step Functions
+# ─────────────────────────────────────────────
+
+  RoleStepFunctions:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "role-stepfunctions-processamento-${Ambiente}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionsPermissoes
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !GetAtt FuncaoValidar.Arn
+                  - !GetAtt FuncaoProcessar.Arn
+                  - !GetAtt FuncaoAgregar.Arn
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:GetItem]
+                Resource: !GetAtt TabelaProcessamentos.Arn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref TopicAlertas
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogDelivery, logs:PutLogEvents]
+                Resource: "*"
+              - Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: "*"
+
+# ─────────────────────────────────────────────
+# Lambda Functions
+# ─────────────────────────────────────────────
+
+  FuncaoValidar:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "validar-arquivo-${Ambiente}"
+      Runtime: python3.12
+      Handler: validar_arquivo.lambda_handler
+      Role: !GetAtt RoleLambda.Arn
+      Timeout: 30
+      MemorySize: 256
+      Code:
+        ZipFile: |
+          def lambda_handler(event, context):
+              return {"valido": True, "motivo": None, "metadados": {}}
+      Environment:
+        Variables:
+          TAMANHO_MAXIMO_MB: !Ref TamanhoMaximoMB
+          AMBIENTE: !Ref Ambiente
+      Layers: []
+      Tags:
+        - Key: Ambiente
+          Value: !Ref Ambiente
+
+  FuncaoProcessar:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "processar-arquivo-${Ambiente}"
+      Runtime: python3.12
+      Handler: processar_arquivo.lambda_handler
+      Role: !GetAtt RoleLambda.Arn
+      Timeout: 900
+      MemorySize: 1024
+      ReservedConcurrentExecutions: 50
+      Code:
+        ZipFile: |
+          def lambda_handler(event, context):
+              return {"registrosProcessados": 0, "registrosComErro": 0, "resumo": {}}
+      Environment:
+        Variables:
+          TABELA_RESULTADOS: !Ref TabelaProcessamentos
+          BUCKET_DESTINO: !Ref BucketRelatorios
+          AMBIENTE: !Ref Ambiente
+
+  FuncaoAgregar:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "agregar-resultados-${Ambiente}"
+      Runtime: python3.12
+      Handler: agregar_resultados.lambda_handler
+      Role: !GetAtt RoleLambda.Arn
+      Timeout: 120
+      MemorySize: 512
+      Code:
+        ZipFile: |
+          def lambda_handler(event, context):
+              return {"totalSucesso": 0, "totalFalha": 0, "totalRegistros": 0, "relatorioUrl": ""}
+      Environment:
+        Variables:
+          BUCKET_RELATORIOS: !Ref BucketRelatorios
+
+# ─────────────────────────────────────────────
+# CloudWatch Log Group para Step Functions
+# ─────────────────────────────────────────────
+
+  LogGroupStepFunctions:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/states/processamento-arquivos-${Ambiente}"
+      RetentionInDays: 30
+
+# ─────────────────────────────────────────────
+# Step Functions State Machine
+# ─────────────────────────────────────────────
+
+  StateMachineProcessamento:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub "processamento-arquivos-${Ambiente}"
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt RoleStepFunctions.Arn
+      TracingConfiguration:
+        Enabled: true  # X-Ray ativado
+      LoggingConfiguration:
+        Level: ALL     # ERROR | ALL | FATAL | OFF
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt LogGroupStepFunctions.Arn
+      DefinitionSubstitutions:
+        ValidarArquivoFunctionArn: !GetAtt FuncaoValidar.Arn
+        ProcessarArquivoFunctionArn: !GetAtt FuncaoProcessar.Arn
+        AgregarResultadosFunctionArn: !GetAtt FuncaoAgregar.Arn
+        TabelaProcessamentosName: !Ref TabelaProcessamentos
+        TopicArn: !Ref TopicAlertas
+      Definition:
+        Comment: Processamento de arquivos S3
+        StartAt: ValidarEntrada
+        States:
+          ValidarEntrada:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: "${ValidarArquivoFunctionArn}"
+              Payload:
+                bucket.$: "$.detail.bucket.name"
+                key.$: "$.detail.object.key"
+            ResultSelector:
+              valido.$: "$.Payload.valido"
+              motivo.$: "$.Payload.motivo"
+            ResultPath: "$.validacao"
+            Retry:
+              - ErrorEquals: ["Lambda.ServiceException"]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: ["States.ALL"]
+                ResultPath: "$.erro"
+                Next: FalhaProcessamento
+            Next: Sucesso
+          Sucesso:
+            Type: Pass
+            End: true
+          FalhaProcessamento:
+            Type: Fail
+            Error: PROCESSAMENTO_FALHOU
+
+# ─────────────────────────────────────────────
+# EventBridge — dispara a State Machine no upload S3
+# ─────────────────────────────────────────────
+
+  RoleEventBridge:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: IniciarStateMachine
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref StateMachineProcessamento
+
+  RegraS3Upload:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "s3-upload-trigger-${Ambiente}"
+      EventPattern:
+        source: ["aws.s3"]
+        detail-type: ["Object Created"]
+        detail:
+          bucket:
+            name: [!Ref BucketOrigem]
+          object:
+            key:
+              - prefix: "uploads/"
+      State: ENABLED
+      Targets:
+        - Id: StateMachineTarget
+          Arn: !Ref StateMachineProcessamento
+          RoleArn: !GetAtt RoleEventBridge.Arn
+
+# ─────────────────────────────────────────────
+# Outputs
+# ─────────────────────────────────────────────
+
+Outputs:
+  StateMachineArn:
+    Value: !Ref StateMachineProcessamento
+    Export:
+      Name: !Sub "${Ambiente}-StateMachineArn"
+
+  BucketOrigemName:
+    Value: !Ref BucketOrigem
+    Export:
+      Name: !Sub "${Ambiente}-BucketOrigem"
+
+  TabelaProcessamentosName:
+    Value: !Ref TabelaProcessamentos
+    Export:
+      Name: !Sub "${Ambiente}-TabelaProcessamentos"
+
+  TopicAlertasArn:
+    Value: !Ref TopicAlertas
+    Export:
+      Name: !Sub "${Ambiente}-TopicAlertas"

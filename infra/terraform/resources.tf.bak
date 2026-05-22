@@ -1,0 +1,352 @@
+# ─────────────────────────────────────────────
+# S3
+# ─────────────────────────────────────────────
+
+resource "aws_s3_bucket" "origem" {
+  bucket = "${local.prefixo}-origem-${local.account_id}"
+}
+
+resource "aws_s3_bucket_versioning" "origem" {
+  bucket = aws_s3_bucket.origem.id
+  versioning_configuration { status = "Enabled" }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "origem" {
+  bucket = aws_s3_bucket.origem.id
+  rule {
+    apply_server_side_encryption_by_default { sse_algorithm = "aws:kms" }
+  }
+}
+
+resource "aws_s3_bucket_notification" "origem" {
+  bucket      = aws_s3_bucket.origem.id
+  eventbridge = true  # envia eventos para EventBridge
+}
+
+resource "aws_s3_bucket" "relatorios" {
+  bucket = "${local.prefixo}-relatorios-${local.account_id}"
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "relatorios" {
+  bucket = aws_s3_bucket.relatorios.id
+  rule {
+    id     = "expirar-relatorios-antigos"
+    status = "Enabled"
+    expiration { days = 90 }
+  }
+}
+
+# ─────────────────────────────────────────────
+# DynamoDB
+# ─────────────────────────────────────────────
+
+resource "aws_dynamodb_table" "processamentos" {
+  name         = "Processamentos-${var.ambiente}"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "pk"
+  range_key    = "sk"
+
+  attribute {
+    name = "pk"
+    type = "S"
+  }
+  attribute {
+    name = "sk"
+    type = "S"
+  }
+
+  ttl {
+    attribute_name = "ttl"
+    enabled        = true
+  }
+
+  point_in_time_recovery { enabled = true }
+  server_side_encryption { enabled = true }
+}
+
+# ─────────────────────────────────────────────
+# SNS
+# ─────────────────────────────────────────────
+
+resource "aws_sns_topic" "alertas" {
+  name = "${local.prefixo}-alertas"
+}
+
+resource "aws_sns_topic_subscription" "email" {
+  topic_arn = aws_sns_topic.alertas.arn
+  protocol  = "email"
+  endpoint  = var.email_alertas
+}
+
+# ─────────────────────────────────────────────
+# IAM — Lambda
+# ─────────────────────────────────────────────
+
+data "aws_iam_policy_document" "lambda_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "lambda" {
+  name               = "${local.prefixo}-lambda-role"
+  assume_role_policy = data.aws_iam_policy_document.lambda_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_basic" {
+  role       = aws_iam_role.lambda.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+resource "aws_iam_role_policy" "lambda_permissoes" {
+  role = aws_iam_role.lambda.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:HeadObject"]
+        Resource = "${aws_s3_bucket.origem.arn}/*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:PutObject"]
+        Resource = "${aws_s3_bucket.relatorios.arn}/*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:BatchWriteItem"]
+        Resource = aws_dynamodb_table.processamentos.arn
+      }
+    ]
+  })
+}
+
+# ─────────────────────────────────────────────
+# IAM — Step Functions
+# ─────────────────────────────────────────────
+
+data "aws_iam_policy_document" "sfn_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["states.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "sfn" {
+  name               = "${local.prefixo}-sfn-role"
+  assume_role_policy = data.aws_iam_policy_document.sfn_assume.json
+}
+
+resource "aws_iam_role_policy" "sfn_permissoes" {
+  role = aws_iam_role.sfn.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["lambda:InvokeFunction"]
+        Resource = [
+          aws_lambda_function.validar.arn,
+          aws_lambda_function.processar.arn,
+          aws_lambda_function.agregar.arn,
+        ]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:PutItem", "dynamodb:GetItem"]
+        Resource = aws_dynamodb_table.processamentos.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["sns:Publish"]
+        Resource = aws_sns_topic.alertas.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogGroup", "logs:CreateLogDelivery", "logs:PutLogEvents",
+                    "logs:DescribeLogGroups", "logs:DescribeResourcePolicies"]
+        Resource = "*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["xray:PutTraceSegments", "xray:PutTelemetryRecords", "xray:GetSamplingRules"]
+        Resource = "*"
+      }
+    ]
+  })
+}
+
+# ─────────────────────────────────────────────
+# Lambda Functions
+# ─────────────────────────────────────────────
+
+# Empacota o código local em ZIP
+data "archive_file" "validar" {
+  type        = "zip"
+  source_file = "${path.module}/../../lambdas/validar_arquivo.py"
+  output_path = "/tmp/validar_arquivo.zip"
+}
+
+data "archive_file" "processar" {
+  type        = "zip"
+  source_file = "${path.module}/../../lambdas/processar_arquivo.py"
+  output_path = "/tmp/processar_arquivo.zip"
+}
+
+data "archive_file" "agregar" {
+  type        = "zip"
+  source_file = "${path.module}/../../lambdas/agregar_resultados.py"
+  output_path = "/tmp/agregar_resultados.zip"
+}
+
+resource "aws_lambda_function" "validar" {
+  function_name    = "${local.prefixo}-validar"
+  filename         = data.archive_file.validar.output_path
+  source_code_hash = data.archive_file.validar.output_base64sha256
+  handler          = "validar_arquivo.lambda_handler"
+  runtime          = "python3.12"
+  role             = aws_iam_role.lambda.arn
+  timeout          = 30
+  memory_size      = 256
+
+  environment {
+    variables = {
+      TAMANHO_MAXIMO_MB = var.tamanho_maximo_mb
+      AMBIENTE          = var.ambiente
+    }
+  }
+}
+
+resource "aws_lambda_function" "processar" {
+  function_name    = "${local.prefixo}-processar"
+  filename         = data.archive_file.processar.output_path
+  source_code_hash = data.archive_file.processar.output_base64sha256
+  handler          = "processar_arquivo.lambda_handler"
+  runtime          = "python3.12"
+  role             = aws_iam_role.lambda.arn
+  timeout          = var.lambda_timeout_processamento
+  memory_size      = 1024
+
+  reserved_concurrent_executions = 50
+
+  environment {
+    variables = {
+      TABELA_RESULTADOS = aws_dynamodb_table.processamentos.name
+      BUCKET_DESTINO    = aws_s3_bucket.relatorios.id
+      AMBIENTE          = var.ambiente
+    }
+  }
+}
+
+resource "aws_lambda_function" "agregar" {
+  function_name    = "${local.prefixo}-agregar"
+  filename         = data.archive_file.agregar.output_path
+  source_code_hash = data.archive_file.agregar.output_base64sha256
+  handler          = "agregar_resultados.lambda_handler"
+  runtime          = "python3.12"
+  role             = aws_iam_role.lambda.arn
+  timeout          = 120
+  memory_size      = 512
+
+  environment {
+    variables = {
+      BUCKET_RELATORIOS = aws_s3_bucket.relatorios.id
+    }
+  }
+}
+
+# ─────────────────────────────────────────────
+# CloudWatch Log Group
+# ─────────────────────────────────────────────
+
+resource "aws_cloudwatch_log_group" "sfn" {
+  name              = "/aws/states/${local.prefixo}-processamento"
+  retention_in_days = 30
+}
+
+# ─────────────────────────────────────────────
+# Step Functions State Machine
+# ─────────────────────────────────────────────
+
+resource "aws_sfn_state_machine" "processamento" {
+  name     = "${local.prefixo}-processamento"
+  role_arn = aws_iam_role.sfn.arn
+  type     = "STANDARD"
+
+  # Referencia o arquivo JSON do workflow (com substituições)
+  definition = templatefile(
+    "${path.module}/../../workflows/02-file-processing.json",
+    {
+      ValidarArquivoFunctionArn  = aws_lambda_function.validar.arn
+      ProcessarArquivoFunctionArn = aws_lambda_function.processar.arn
+      TabelaProcessamentosName   = aws_dynamodb_table.processamentos.name
+      TopicArn                   = aws_sns_topic.alertas.arn
+    }
+  )
+
+  logging_configuration {
+    level                  = "ALL"
+    include_execution_data = true
+    log_destination        = "${aws_cloudwatch_log_group.sfn.arn}:*"
+  }
+
+  tracing_configuration {
+    enabled = true
+  }
+}
+
+# ─────────────────────────────────────────────
+# EventBridge — dispara State Machine no upload S3
+# ─────────────────────────────────────────────
+
+resource "aws_cloudwatch_event_rule" "s3_upload" {
+  name = "${local.prefixo}-s3-upload"
+  event_pattern = jsonencode({
+    source      = ["aws.s3"]
+    detail-type = ["Object Created"]
+    detail = {
+      bucket = { name = [aws_s3_bucket.origem.id] }
+      object = { key = [{ prefix = "uploads/" }] }
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "sfn" {
+  rule     = aws_cloudwatch_event_rule.s3_upload.name
+  arn      = aws_sfn_state_machine.processamento.arn
+  role_arn = aws_iam_role.eventbridge.arn
+}
+
+resource "aws_iam_role" "eventbridge" {
+  name = "${local.prefixo}-eventbridge-role"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "events.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "eventbridge" {
+  role = aws_iam_role.eventbridge.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["states:StartExecution"]
+      Resource = aws_sfn_state_machine.processamento.arn
+    }]
+  })
+}

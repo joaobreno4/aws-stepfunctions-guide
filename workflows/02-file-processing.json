@@ -1,0 +1,239 @@
+{
+  "Comment": "Workflow Intermediário — Validação + Processamento de arquivo S3 com tratamento de erros",
+  "StartAt": "ValidarEntrada",
+  "States": {
+
+    "ValidarEntrada": {
+      "Type": "Task",
+      "Comment": "Valida campos obrigatórios antes de prosseguir.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ValidarArquivoFunctionArn}",
+        "Payload": {
+          "bucket.$": "$.detail.bucket.name",
+          "key.$": "$.detail.object.key",
+          "tamanho.$": "$.detail.object.size"
+        }
+      },
+      "ResultSelector": {
+        "valido.$": "$.Payload.valido",
+        "motivo.$": "$.Payload.motivo",
+        "metadados.$": "$.Payload.metadados"
+      },
+      "ResultPath": "$.validacao",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "ArquivoValido?"
+    },
+
+    "ArquivoValido?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.validacao.valido",
+          "BooleanEquals": true,
+          "Next": "ProcessarArquivo"
+        }
+      ],
+      "Default": "RegistrarArquivoInvalido"
+    },
+
+    "RegistrarArquivoInvalido": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${TabelaProcessamentosName}",
+        "Item": {
+          "pk":       { "S.$": "States.Format('EXEC#{}', $$.Execution.Name)" },
+          "sk":       { "S": "INVALIDO" },
+          "bucket":   { "S.$": "$.detail.bucket.name" },
+          "chave":    { "S.$": "$.detail.object.key" },
+          "status":   { "S": "INVALIDO" },
+          "motivo":   { "S.$": "$.validacao.motivo" },
+          "criadoEm": { "S.$": "$$.Execution.StartTime" }
+        }
+      },
+      "ResultPath": null,
+      "Next": "NotificarArquivoInvalido"
+    },
+
+    "NotificarArquivoInvalido": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicArn}",
+        "Subject": "Arquivo Inválido Recebido",
+        "Message": {
+          "Input.$": "States.JsonToString(States.JsonMerge($.detail, $.validacao, false))"
+        },
+        "MessageAttributes": {
+          "tipo": { "DataType": "String", "StringValue": "ARQUIVO_INVALIDO" }
+        }
+      },
+      "ResultPath": null,
+      "Next": "FalhaArquivoInvalido"
+    },
+
+    "FalhaArquivoInvalido": {
+      "Type": "Fail",
+      "Error": "ARQUIVO_INVALIDO",
+      "CausePath": "$.validacao.motivo"
+    },
+
+    "ProcessarArquivo": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ProcessarArquivoFunctionArn}",
+        "Payload": {
+          "bucket.$": "$.detail.bucket.name",
+          "key.$": "$.detail.object.key",
+          "metadados.$": "$.validacao.metadados"
+        }
+      },
+      "ResultSelector": {
+        "registrosProcessados.$": "$.Payload.registrosProcessados",
+        "registrosComErro.$": "$.Payload.registrosComErro",
+        "resumo.$": "$.Payload.resumo"
+      },
+      "ResultPath": "$.processamento",
+      "TimeoutSeconds": 900,
+      "HeartbeatSeconds": 60,
+      "Retry": [
+        {
+          "ErrorEquals": ["ProcessamentoTemporarioError"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 1.5
+        },
+        {
+          "ErrorEquals": ["Lambda.ServiceException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["ArquivoCorrompidoError"],
+          "ResultPath": "$.erro",
+          "Next": "RegistrarErroProcessamento"
+        },
+        {
+          "ErrorEquals": ["States.TaskFailed", "States.Timeout"],
+          "ResultPath": "$.erro",
+          "Next": "RegistrarErroProcessamento"
+        }
+      ],
+      "Next": "SalvarResultado"
+    },
+
+    "SalvarResultado": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${TabelaProcessamentosName}",
+        "Item": {
+          "pk":            { "S.$": "States.Format('EXEC#{}', $$.Execution.Name)" },
+          "sk":            { "S": "SUCESSO" },
+          "bucket":        { "S.$": "$.detail.bucket.name" },
+          "chave":         { "S.$": "$.detail.object.key" },
+          "status":        { "S": "PROCESSADO" },
+          "registrosOk":   { "N.$": "States.Format('{}', $.processamento.registrosProcessados)" },
+          "registrosErro": { "N.$": "States.Format('{}', $.processamento.registrosComErro)" },
+          "criadoEm":      { "S.$": "$$.Execution.StartTime" },
+          "concluidoEm":   { "S.$": "$$.State.EnteredTime" }
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": ["DynamoDB.ProvisionedThroughputExceededException"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 5,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "NotificarSucesso"
+    },
+
+    "NotificarSucesso": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicArn}",
+        "Subject": "Arquivo Processado com Sucesso",
+        "Message.$": "States.Format('Arquivo {} processado. Registros: {}, Erros: {}', $.detail.object.key, $.processamento.registrosProcessados, $.processamento.registrosComErro)",
+        "MessageAttributes": {
+          "tipo": { "DataType": "String", "StringValue": "PROCESSAMENTO_SUCESSO" }
+        }
+      },
+      "ResultPath": null,
+      "Next": "Sucesso"
+    },
+
+    "Sucesso": {
+      "Type": "Pass",
+      "Parameters": {
+        "status": "CONCLUIDO",
+        "executionId.$": "$$.Execution.Id",
+        "processamento.$": "$.processamento"
+      },
+      "End": true
+    },
+
+    "RegistrarErroProcessamento": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${TabelaProcessamentosName}",
+        "Item": {
+          "pk":       { "S.$": "States.Format('EXEC#{}', $$.Execution.Name)" },
+          "sk":       { "S": "ERRO" },
+          "bucket":   { "S.$": "$.detail.bucket.name" },
+          "chave":    { "S.$": "$.detail.object.key" },
+          "status":   { "S": "ERRO" },
+          "erro":     { "S.$": "States.Format('{}', $.erro)" },
+          "criadoEm": { "S.$": "$$.Execution.StartTime" }
+        }
+      },
+      "ResultPath": null,
+      "Next": "NotificarFalha"
+    },
+
+    "NotificarFalha": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicArn}",
+        "Subject": "FALHA no Processamento de Arquivo",
+        "Message.$": "States.Format('ERRO ao processar {}. Detalhes: {}', $.detail.object.key, States.JsonToString($.erro))",
+        "MessageAttributes": {
+          "tipo": { "DataType": "String", "StringValue": "PROCESSAMENTO_FALHA" }
+        }
+      },
+      "ResultPath": null,
+      "Next": "FalhaProcessamento"
+    },
+
+    "FalhaProcessamento": {
+      "Type": "Fail",
+      "Error": "PROCESSAMENTO_FALHOU",
+      "CausePath": "States.Format('{}', $.erro)"
+    }
+  }
+}
